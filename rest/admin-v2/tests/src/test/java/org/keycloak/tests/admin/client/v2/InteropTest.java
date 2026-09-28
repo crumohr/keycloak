@@ -24,6 +24,7 @@ import java.util.stream.Collectors;
 import jakarta.ws.rs.core.Response;
 
 import org.keycloak.admin.client.resource.RealmResource;
+import org.keycloak.authentication.authenticators.client.FederatedJWTClientAuthenticator;
 import org.keycloak.common.Profile;
 import org.keycloak.representations.admin.v2.BaseClientRepresentation;
 import org.keycloak.representations.admin.v2.OIDCClientRepresentation;
@@ -107,6 +108,45 @@ public class InteropTest extends AbstractClientApiV2Test {
             ClientRepresentation createdV1Client = realm.clients().get(clientUuid).toRepresentation();
 
             BaseClientRepresentation v2Client = getClientsApi().client("v1-created-client").getClient();
+            ClientRepresentationComparator.ComparisonResult result =
+                ClientRepresentationComparator.compare(createdV1Client, v2Client);
+
+            assertTrue(result.allMatch(), "V1 and V2 representations should match:\n" + result);
+        } finally {
+            realm.clients().get(clientUuid).remove();
+        }
+    }
+
+    /**
+     * Test: Create a client with federated JWT authentication using the v1 API, then assert/read using the v2 API.
+     */
+    @Test
+    public void createFederatedJwtWithV1AssertWithV2() {
+        RealmResource realm = adminClient.realm(getRealmName());
+
+        ClientRepresentation v1Client = new ClientRepresentation();
+        v1Client.setClientId("v1-federated-jwt-client");
+        v1Client.setName("V1 Federated JWT Client");
+        v1Client.setEnabled(true);
+        v1Client.setPublicClient(false);
+        v1Client.setProtocol("openid-connect");
+        v1Client.setClientAuthenticatorType(FederatedJWTClientAuthenticator.PROVIDER_ID);
+        v1Client.setAttributes(java.util.Map.of(
+            FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, "my-idp",
+            FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, "my-subject"));
+
+        Response response = realm.clients().create(v1Client);
+        String clientUuid = ApiUtil.getCreatedId(response);
+        response.close();
+
+        try {
+            ClientRepresentation createdV1Client = realm.clients().get(clientUuid).toRepresentation();
+
+            OIDCClientRepresentation v2Client = (OIDCClientRepresentation) getClientsApi().client("v1-federated-jwt-client").getClient();
+            assertThat(v2Client.getAuth(), notNullValue());
+            assertThat(v2Client.getAuth().getIdentityProvider(), is("my-idp"));
+            assertThat(v2Client.getAuth().getSubject(), is("my-subject"));
+
             ClientRepresentationComparator.ComparisonResult result =
                 ClientRepresentationComparator.compare(createdV1Client, v2Client);
 

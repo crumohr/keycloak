@@ -21,6 +21,16 @@
             "type" : "string",
             "maxLength" : 65536,
             "description" : "Public key used to authenticate this client with Signed JWT authentication. Validation: size must be between 0 and 65536"
+          },
+          "identityProvider" : {
+            "type" : "string",
+            "maxLength" : 255,
+            "description" : "Alias of the realm identity provider that issues the client assertions for Federated JWT authentication. Validation: size must be between 0 and 255; Both identityProvider and subject are required for federated-jwt authentication, which does not allow a secret; they are not valid for any other authentication method"
+          },
+          "subject" : {
+            "type" : "string",
+            "maxLength" : 255,
+            "description" : "Expected `sub` claim of the client assertion for Federated JWT authentication. Validation: size must be between 0 and 255; Both identityProvider and subject are required for federated-jwt authentication, which does not allow a secret; they are not valid for any other authentication method"
           }
         }
       },

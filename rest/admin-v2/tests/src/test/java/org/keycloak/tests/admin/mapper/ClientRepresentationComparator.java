@@ -25,6 +25,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
+import org.keycloak.authentication.authenticators.client.FederatedJWTClientAuthenticator;
 import org.keycloak.representations.admin.v2.BaseClientRepresentation;
 import org.keycloak.representations.admin.v2.OIDCClientRepresentation;
 import org.keycloak.representations.admin.v2.OIDCClientRepresentation.Flow;
@@ -111,7 +112,19 @@ public class ClientRepresentationComparator {
     private void compareAuth(OIDCClientRepresentation oidc) {
         String expectedMethod = determineExpectedAuthMethod();
         compare("clientAuthenticatorType→auth.method", expectedMethod, getAuthField(oidc, OIDCClientRepresentation.Auth::getMethod));
-        compare("secret→auth.secret", v1.getSecret(), getAuthField(oidc, OIDCClientRepresentation.Auth::getSecret));
+        if (FederatedJWTClientAuthenticator.PROVIDER_ID.equals(expectedMethod)) {
+            // v2 never exposes the secret of a federated client, not even one left over from v1
+            compare("secret→auth.secret", null, getAuthField(oidc, OIDCClientRepresentation.Auth::getSecret));
+        } else {
+            compare("secret→auth.secret", v1.getSecret(), getAuthField(oidc, OIDCClientRepresentation.Auth::getSecret));
+        }
+        Map<String, String> attrs = v1.getAttributes();
+        compare("attr[jwt.credential.issuer]→auth.identityProvider",
+                attrs != null ? attrs.get(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY) : null,
+                getAuthField(oidc, OIDCClientRepresentation.Auth::getIdentityProvider));
+        compare("attr[jwt.credential.sub]→auth.subject",
+                attrs != null ? attrs.get(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY) : null,
+                getAuthField(oidc, OIDCClientRepresentation.Auth::getSubject));
     }
 
     private String determineExpectedAuthMethod() {

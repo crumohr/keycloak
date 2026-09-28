@@ -9,6 +9,7 @@ import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
+import org.keycloak.authentication.authenticators.client.FederatedJWTClientAuthenticator;
 import org.keycloak.models.ClientModel;
 import org.keycloak.models.RoleModel;
 import org.keycloak.representations.admin.v2.OIDCClientRepresentation;
@@ -97,17 +98,32 @@ public final class OIDCClientModelSchema extends BaseClientModelSchema<OIDCClien
         if (!model.isPublicClient()) {
             OIDCClientRepresentation.Auth auth = new OIDCClientRepresentation.Auth();
             auth.setMethod(model.getClientAuthenticatorType());
-            auth.setSecret(model.getSecret());
+            if (FederatedJWTClientAuthenticator.PROVIDER_ID.equals(model.getClientAuthenticatorType())) {
+                // a secret left over from a v1 write or a realm import is never exposed, so that the
+                // representation round-trips through the v2 update, which rejects a secret
+                auth.setIdentityProvider(model.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY));
+                auth.setSubject(model.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY));
+            } else {
+                auth.setSecret(model.getSecret());
+            }
             return auth;
         }
         return null;
     }
 
     private void setAuth(ClientModel model, OIDCClientRepresentation.Auth auth) {
+        // the federated lookup identity must not survive a method switch or a switch to a public client,
+        // as a stale pair keeps matching client assertions issued for the identity provider
+        model.removeAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY);
+        model.removeAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY);
         if (auth != null) {
             model.setPublicClient(false);
             model.setClientAuthenticatorType(auth.getMethod());
             model.setSecret(auth.getSecret());
+            if (FederatedJWTClientAuthenticator.PROVIDER_ID.equals(auth.getMethod())) {
+                model.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, auth.getIdentityProvider());
+                model.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, auth.getSubject());
+            }
         } else {
             model.setPublicClient(true);
         }

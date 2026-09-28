@@ -19,6 +19,7 @@ package org.keycloak.tests.admin.mapper;
 
 import java.util.Set;
 
+import org.keycloak.authentication.authenticators.client.FederatedJWTClientAuthenticator;
 import org.keycloak.common.Profile;
 import org.keycloak.models.ClientModel;
 import org.keycloak.models.KeycloakSession;
@@ -148,6 +149,58 @@ public class OIDCClientModelMapperTest {
             assertThat(rep.getAuth(), notNullValue());
             assertThat(rep.getAuth().getMethod(), is("client-secret"));
             assertThat(rep.getAuth().getSecret(), is("my-secret"));
+        } finally {
+            realm.removeClient(clientModel.getId());
+        }
+    }
+
+    @TestOnServer
+    public void fromModel_mapsFederatedAuthFields(KeycloakSession session) {
+        RealmModel realm = session.realms().getRealmByName("master");
+        session.getContext().setRealm(realm);
+
+        ClientModel clientModel = realm.addClient("test-federated-client");
+        try {
+            setupBasicClientModel(clientModel);
+            clientModel.setPublicClient(false);
+            clientModel.setClientAuthenticatorType(FederatedJWTClientAuthenticator.PROVIDER_ID);
+            // a secret left over from a v1 write or a realm import is never exposed
+            clientModel.setSecret("legacy-secret");
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, "my-idp");
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, "my-subject");
+
+            OIDCClientModelSchema schema = OIDCClientModelSchema.INSTANCE;
+            OIDCClientRepresentation rep = (OIDCClientRepresentation) schema.fromModel(clientModel);
+
+            assertThat(rep.getAuth(), notNullValue());
+            assertThat(rep.getAuth().getSecret(), nullValue());
+            assertThat(rep.getAuth().getIdentityProvider(), is("my-idp"));
+            assertThat(rep.getAuth().getSubject(), is("my-subject"));
+        } finally {
+            realm.removeClient(clientModel.getId());
+        }
+    }
+
+    @TestOnServer
+    public void fromModel_noFederatedAuthFieldsForOtherMethods(KeycloakSession session) {
+        RealmModel realm = session.realms().getRealmByName("master");
+        session.getContext().setRealm(realm);
+
+        ClientModel clientModel = realm.addClient("test-stale-federated-client");
+        try {
+            setupBasicClientModel(clientModel);
+            clientModel.setPublicClient(false);
+            clientModel.setClientAuthenticatorType("client-secret");
+            // attributes that survived e.g. a v1 update of the authenticator type
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, "my-idp");
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, "my-subject");
+
+            OIDCClientModelSchema schema = OIDCClientModelSchema.INSTANCE;
+            OIDCClientRepresentation rep = (OIDCClientRepresentation) schema.fromModel(clientModel);
+
+            assertThat(rep.getAuth(), notNullValue());
+            assertThat(rep.getAuth().getIdentityProvider(), nullValue());
+            assertThat(rep.getAuth().getSubject(), nullValue());
         } finally {
             realm.removeClient(clientModel.getId());
         }
@@ -389,6 +442,114 @@ public class OIDCClientModelMapperTest {
             assertThat(clientModel.isPublicClient(), is(false));
             assertThat(clientModel.getClientAuthenticatorType(), is("client-jwt"));
             assertThat(clientModel.getSecret(), is("jwt-secret"));
+        } finally {
+            realm.removeClient(clientModel.getId());
+        }
+    }
+
+    @TestOnServer
+    public void toModel_setsFederatedAuthAttributes(KeycloakSession session) {
+        RealmModel realm = session.realms().getRealmByName("master");
+        session.getContext().setRealm(realm);
+
+        ClientModel clientModel = realm.addClient("test-tomodel-federated");
+        try {
+            OIDCClientRepresentation rep = new OIDCClientRepresentation();
+            rep.setEnabled(true);
+            rep.setClientId("test-tomodel-federated");
+            rep.setRedirectUris(Set.of());
+            rep.setWebOrigins(Set.of());
+            rep.setLoginFlows(Set.of());
+
+            OIDCClientRepresentation.Auth auth = new OIDCClientRepresentation.Auth();
+            auth.setMethod(FederatedJWTClientAuthenticator.PROVIDER_ID);
+            auth.setIdentityProvider("my-idp");
+            auth.setSubject("my-subject");
+            rep.setAuth(auth);
+
+            OIDCClientModelSchema schema = OIDCClientModelSchema.INSTANCE;
+            schema.populate(clientModel, rep);
+
+            assertThat(clientModel.isPublicClient(), is(false));
+            assertThat(clientModel.getClientAuthenticatorType(), is(FederatedJWTClientAuthenticator.PROVIDER_ID));
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY), is("my-idp"));
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY), is("my-subject"));
+
+            // a second federated update replaces the previous lookup identity
+            auth.setIdentityProvider("other-idp");
+            auth.setSubject("other-subject");
+            schema.populate(clientModel, rep);
+
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY), is("other-idp"));
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY), is("other-subject"));
+        } finally {
+            realm.removeClient(clientModel.getId());
+        }
+    }
+
+    @TestOnServer
+    public void toModel_removesFederatedAuthAttributesOnMethodSwitch(KeycloakSession session) {
+        RealmModel realm = session.realms().getRealmByName("master");
+        session.getContext().setRealm(realm);
+
+        ClientModel clientModel = realm.addClient("test-tomodel-federated-switch");
+        try {
+            setupBasicClientModel(clientModel);
+            clientModel.setPublicClient(false);
+            clientModel.setClientAuthenticatorType(FederatedJWTClientAuthenticator.PROVIDER_ID);
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, "my-idp");
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, "my-subject");
+
+            OIDCClientRepresentation rep = new OIDCClientRepresentation();
+            rep.setEnabled(true);
+            rep.setClientId("test-tomodel-federated-switch");
+            rep.setRedirectUris(Set.of());
+            rep.setWebOrigins(Set.of());
+            rep.setLoginFlows(Set.of());
+
+            OIDCClientRepresentation.Auth auth = new OIDCClientRepresentation.Auth();
+            auth.setMethod("client-secret");
+            auth.setSecret("my-secret");
+            rep.setAuth(auth);
+
+            OIDCClientModelSchema schema = OIDCClientModelSchema.INSTANCE;
+            schema.populate(clientModel, rep);
+
+            assertThat(clientModel.getClientAuthenticatorType(), is("client-secret"));
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY), nullValue());
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY), nullValue());
+        } finally {
+            realm.removeClient(clientModel.getId());
+        }
+    }
+
+    @TestOnServer
+    public void toModel_removesFederatedAuthAttributesWhenNoAuth(KeycloakSession session) {
+        RealmModel realm = session.realms().getRealmByName("master");
+        session.getContext().setRealm(realm);
+
+        ClientModel clientModel = realm.addClient("test-tomodel-federated-public");
+        try {
+            setupBasicClientModel(clientModel);
+            clientModel.setPublicClient(false);
+            clientModel.setClientAuthenticatorType(FederatedJWTClientAuthenticator.PROVIDER_ID);
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, "my-idp");
+            clientModel.setAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, "my-subject");
+
+            OIDCClientRepresentation rep = new OIDCClientRepresentation();
+            rep.setEnabled(true);
+            rep.setClientId("test-tomodel-federated-public");
+            rep.setRedirectUris(Set.of());
+            rep.setWebOrigins(Set.of());
+            rep.setLoginFlows(Set.of());
+            rep.setAuth(null);
+
+            OIDCClientModelSchema schema = OIDCClientModelSchema.INSTANCE;
+            schema.populate(clientModel, rep);
+
+            assertThat(clientModel.isPublicClient(), is(true));
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY), nullValue());
+            assertThat(clientModel.getAttribute(FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY), nullValue());
         } finally {
             realm.removeClient(clientModel.getId());
         }

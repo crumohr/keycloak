@@ -17,9 +17,11 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
 
 import org.keycloak.admin.api.client.ClientApi;
+import org.keycloak.authentication.authenticators.client.FederatedJWTClientAuthenticator;
 import org.keycloak.authorization.fgap.AdminPermissionsSchema;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.representations.admin.v2.BaseClientRepresentation;
+import org.keycloak.representations.admin.v2.OIDCClientRepresentation;
 import org.keycloak.scim.protocol.ForbiddenException;
 import org.keycloak.services.PatchType;
 import org.keycloak.services.ServiceException;
@@ -127,8 +129,12 @@ public class DefaultClientApi implements ClientApi {
                         if (!patchNode.isObject()) {
                             throw new WebApplicationException("Cannot replace client resource with non-object", Response.Status.BAD_REQUEST);
                         }
+                        // the merge updates the current representation in place, so the method of
+                        // the previous authentication must be captured before it
+                        String previousAuthMethod = authMethodOf(current);
                         final ObjectReader objectReader = MAPPER.readerForUpdating(current);
                         updated = objectReader.readValue(patchNode);
+                        dropAuthFieldsOfThePreviousMethod(previousAuthMethod, updated, patchNode);
                     } catch (JsonMappingException e) {
                         if (e.getPath().isEmpty()) {
                             throw new WebApplicationException("Invalid patch", Response.Status.BAD_REQUEST);
@@ -162,6 +168,47 @@ public class DefaultClientApi implements ClientApi {
         if (!Objects.equals(pathId, payloadId)) {
             throw new WebApplicationException("Field 'clientId' in payload does not match the provided 'clientId'", Response.Status.BAD_REQUEST);
         }
+    }
+
+    /**
+     * A method switch in a merge patch must not keep the fields of the previous method: the merge
+     * combines them into the updated authentication, where the validation rejects the combination
+     * (a secret with the federated JWT, the federated fields with any other method) or stale
+     * credentials would survive the switch. Only what the merge added from the current client is
+     * dropped: fields the patch itself provides are the caller's expressed intent, and an invalid
+     * combination must be rejected rather than silently corrected.
+     */
+    private static void dropAuthFieldsOfThePreviousMethod(String previousMethod, BaseClientRepresentation updated, JsonNode patch) {
+        if (!(updated instanceof OIDCClientRepresentation updatedOidc)) {
+            return;
+        }
+        OIDCClientRepresentation.Auth updatedAuth = updatedOidc.getAuth();
+        if (previousMethod == null || updatedAuth == null || Objects.equals(previousMethod, updatedAuth.getMethod())) {
+            return;
+        }
+        JsonNode authPatch = patch.get("auth");
+        if (FederatedJWTClientAuthenticator.PROVIDER_ID.equals(updatedAuth.getMethod()) && !hasPatchField(authPatch, "secret")) {
+            updatedAuth.setSecret(null);
+        }
+        if (FederatedJWTClientAuthenticator.PROVIDER_ID.equals(previousMethod)) {
+            if (!hasPatchField(authPatch, "identityProvider")) {
+                updatedAuth.setIdentityProvider(null);
+            }
+            if (!hasPatchField(authPatch, "subject")) {
+                updatedAuth.setSubject(null);
+            }
+        }
+    }
+
+    private static String authMethodOf(BaseClientRepresentation client) {
+        if (!(client instanceof OIDCClientRepresentation oidc) || oidc.getAuth() == null) {
+            return null;
+        }
+        return oidc.getAuth().getMethod();
+    }
+
+    private static boolean hasPatchField(JsonNode authPatch, String field) {
+        return authPatch != null && authPatch.has(field);
     }
 
     @DELETE

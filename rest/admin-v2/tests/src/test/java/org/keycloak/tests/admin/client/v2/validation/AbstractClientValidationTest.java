@@ -888,6 +888,99 @@ public abstract class AbstractClientValidationTest extends AbstractClientApiV2Te
     }
 
     // ===========================================
+    // Federated auth constraint tests (OIDC-only)
+    // ===========================================
+
+    @Test
+    public void testFederatedJwtRequiresIdentityProvider() throws Exception {
+        var request = getRequest();
+        setAuthHeader(request);
+
+        request.setEntity(new StringEntity("""
+                {
+                    "protocol": "openid-connect",
+                    "clientId": "%s",
+                    "auth": {"method": "federated-jwt", "subject": "my-subject"},
+                    "enabled": true
+                }
+                """.formatted(getPayloadClientId())));
+
+        try (var response = client.execute(request)) {
+            assertThat(response.getStatusLine().getStatusCode(), is(400));
+            var body = mapper.createParser(response.getEntity().getContent()).readValueAs(ViolationExceptionResponse.class);
+            assertThat(body.error(), is("Provided data is invalid"));
+            assertThat(body.violations(), hasItem("auth.identityProvider: must not be blank when authentication method is federated-jwt"));
+        }
+    }
+
+    @Test
+    public void testFederatedJwtRequiresSubject() throws Exception {
+        var request = getRequest();
+        setAuthHeader(request);
+
+        request.setEntity(new StringEntity("""
+                {
+                    "protocol": "openid-connect",
+                    "clientId": "%s",
+                    "auth": {"method": "federated-jwt", "identityProvider": "my-idp"},
+                    "enabled": true
+                }
+                """.formatted(getPayloadClientId())));
+
+        try (var response = client.execute(request)) {
+            assertThat(response.getStatusLine().getStatusCode(), is(400));
+            var body = mapper.createParser(response.getEntity().getContent()).readValueAs(ViolationExceptionResponse.class);
+            assertThat(body.error(), is("Provided data is invalid"));
+            assertThat(body.violations(), hasItem("auth.subject: must not be blank when authentication method is federated-jwt"));
+        }
+    }
+
+    @Test
+    public void testFederatedJwtRejectsSecret() throws Exception {
+        var request = getRequest();
+        setAuthHeader(request);
+
+        request.setEntity(new StringEntity("""
+                {
+                    "protocol": "openid-connect",
+                    "clientId": "%s",
+                    "auth": {"method": "federated-jwt", "identityProvider": "my-idp", "subject": "my-subject", "secret": "my-test-secret-value"},
+                    "enabled": true
+                }
+                """.formatted(getPayloadClientId())));
+
+        try (var response = client.execute(request)) {
+            assertThat(response.getStatusLine().getStatusCode(), is(400));
+            var body = mapper.createParser(response.getEntity().getContent()).readValueAs(ViolationExceptionResponse.class);
+            assertThat(body.error(), is("Provided data is invalid"));
+            assertThat(body.violations(), hasItem("auth.secret: must not be specified when authentication method is federated-jwt"));
+        }
+    }
+
+    @Test
+    public void testFederatedFieldsRejectedForOtherMethods() throws Exception {
+        var request = getRequest();
+        setAuthHeader(request);
+
+        request.setEntity(new StringEntity("""
+                {
+                    "protocol": "openid-connect",
+                    "clientId": "%s",
+                    "auth": {"method": "client-secret", "secret": "my-test-secret-value", "identityProvider": "my-idp", "subject": "my-subject"},
+                    "enabled": true
+                }
+                """.formatted(getPayloadClientId())));
+
+        try (var response = client.execute(request)) {
+            assertThat(response.getStatusLine().getStatusCode(), is(400));
+            var body = mapper.createParser(response.getEntity().getContent()).readValueAs(ViolationExceptionResponse.class);
+            assertThat(body.error(), is("Provided data is invalid"));
+            assertThat(body.violations(), hasItem("auth.identityProvider: can only be specified when authentication method is federated-jwt"));
+            assertThat(body.violations(), hasItem("auth.subject: can only be specified when authentication method is federated-jwt"));
+        }
+    }
+
+    // ===========================================
     // SAML field constraint tests (SAML-only)
     // ===========================================
 

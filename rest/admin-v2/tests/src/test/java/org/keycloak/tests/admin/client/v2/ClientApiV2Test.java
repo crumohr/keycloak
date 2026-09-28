@@ -25,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.stream.Stream;
@@ -33,11 +34,13 @@ import jakarta.ws.rs.BadRequestException;
 import jakarta.ws.rs.NotFoundException;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
 
 import org.keycloak.admin.api.ListOptions;
 import org.keycloak.admin.api.PatchTypeNames;
 import org.keycloak.admin.client.Keycloak;
 import org.keycloak.authentication.authenticators.client.ClientIdAndSecretAuthenticator;
+import org.keycloak.authentication.authenticators.client.FederatedJWTClientAuthenticator;
 import org.keycloak.authentication.authenticators.client.JWTClientAuthenticator;
 import org.keycloak.authentication.authenticators.client.JWTClientSecretAuthenticator;
 import org.keycloak.common.Profile;
@@ -48,6 +51,7 @@ import org.keycloak.provider.ProviderEventListener;
 import org.keycloak.representations.admin.v2.BaseClientRepresentation;
 import org.keycloak.representations.admin.v2.OIDCClientRepresentation;
 import org.keycloak.representations.admin.v2.SAMLClientRepresentation;
+import org.keycloak.representations.idm.ClientRepresentation;
 import org.keycloak.services.client.ClientSortField;
 import org.keycloak.services.error.ViolationExceptionResponse;
 import org.keycloak.testframework.annotations.InjectAdminClient;
@@ -1333,6 +1337,181 @@ public class ClientApiV2Test extends AbstractClientApiV2Test{
         // now turn this client to public one
         putAuth = getResultingAuthConfigPut(null, clientId);
         assertThat(putAuth, nullValue());
+    }
+
+    /**
+     * Asserts that a client can be created and updated with the federated JWT authentication, that the
+     * fields are read back, and that the client attributes the authenticator reads for the lookup are
+     * stored and replaced accordingly.
+     */
+    @Test
+    void createAndUpdateClientWithFederatedJwt() {
+        String clientId = "federated-jwt-client";
+        OIDCClientRepresentation.Auth auth = new OIDCClientRepresentation.Auth();
+        auth.setMethod(FederatedJWTClientAuthenticator.PROVIDER_ID);
+        auth.setIdentityProvider("my-idp");
+        auth.setSubject("my-subject");
+
+        OIDCClientRepresentation.Auth createdAuth = getResultingAuthConfigPost(auth, clientId);
+        assertThat(createdAuth, notNullValue());
+        assertThat(createdAuth.getMethod(), is(FederatedJWTClientAuthenticator.PROVIDER_ID));
+        assertThat(createdAuth.getIdentityProvider(), is("my-idp"));
+        assertThat(createdAuth.getSubject(), is("my-subject"));
+        assertFederatedJwtAttributes(clientId, "my-idp", "my-subject");
+
+        // an update replaces the previous lookup identity
+        auth.setIdentityProvider("other-idp");
+        auth.setSubject("other-subject");
+        OIDCClientRepresentation.Auth updatedAuth = getResultingAuthConfigPut(auth, clientId);
+        assertThat(updatedAuth.getIdentityProvider(), is("other-idp"));
+        assertThat(updatedAuth.getSubject(), is("other-subject"));
+
+        OIDCClientRepresentation fetchedClient = (OIDCClientRepresentation) getClientApi(clientId).getClient();
+        assertThat(fetchedClient.getAuth(), notNullValue());
+        assertThat(fetchedClient.getAuth().getIdentityProvider(), is("other-idp"));
+        assertThat(fetchedClient.getAuth().getSubject(), is("other-subject"));
+        assertFederatedJwtAttributes(clientId, "other-idp", "other-subject");
+
+        // a switch to another method removes the lookup identity
+        OIDCClientRepresentation.Auth secretAuth = new OIDCClientRepresentation.Auth();
+        secretAuth.setMethod(ClientIdAndSecretAuthenticator.PROVIDER_ID);
+        secretAuth.setSecret("top-secret");
+        OIDCClientRepresentation.Auth switchedAuth = getResultingAuthConfigPut(secretAuth, clientId);
+        assertThat(switchedAuth.getMethod(), is(ClientIdAndSecretAuthenticator.PROVIDER_ID));
+        assertThat(switchedAuth.getIdentityProvider(), nullValue());
+        assertThat(switchedAuth.getSubject(), nullValue());
+        assertFederatedJwtAttributes(clientId, null, null);
+    }
+
+    /**
+     * Asserts that a federated client carrying a legacy secret, created through the v1 API or a realm
+     * import, round-trips through the v2 API: the secret is not exposed on read, the unchanged v2
+     * representation is accepted on update, and the federated attributes are kept.
+     */
+    @Test
+    void roundTripFederatedClientWithLegacySecret() {
+        String clientId = "federated-jwt-legacy-secret";
+        var realm = adminClient.realm(getRealmName());
+
+        ClientRepresentation v1Client = new ClientRepresentation();
+        v1Client.setClientId(clientId);
+        v1Client.setProtocol("openid-connect");
+        v1Client.setPublicClient(false);
+        v1Client.setRedirectUris(List.of("http://localhost/callback"));
+        v1Client.setClientAuthenticatorType(FederatedJWTClientAuthenticator.PROVIDER_ID);
+        v1Client.setSecret("legacy-secret-value");
+        v1Client.setAttributes(Map.of(
+                FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, "my-idp",
+                FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, "my-subject"));
+
+        try (Response response = realm.clients().create(v1Client)) {
+            assertThat(response.getStatus(), is(201));
+        }
+
+        OIDCClientRepresentation fetchedClient = (OIDCClientRepresentation) getClientApi(clientId).getClient();
+        assertThat(fetchedClient.getAuth(), notNullValue());
+        assertThat(fetchedClient.getAuth().getSecret(), nullValue());
+        assertThat(fetchedClient.getAuth().getIdentityProvider(), is("my-idp"));
+        assertThat(fetchedClient.getAuth().getSubject(), is("my-subject"));
+
+        try (var response = getClientsApi().client(clientId).createOrUpdateClient(fetchedClient)) {
+            assertThat(response.getStatus(), is(200));
+        }
+
+        OIDCClientRepresentation updatedClient = (OIDCClientRepresentation) getClientApi(clientId).getClient();
+        assertThat(updatedClient.getAuth().getSecret(), nullValue());
+        assertThat(updatedClient.getAuth().getIdentityProvider(), is("my-idp"));
+        assertThat(updatedClient.getAuth().getSubject(), is("my-subject"));
+        assertFederatedJwtAttributes(clientId, "my-idp", "my-subject");
+    }
+
+    /**
+     * Asserts that a merge patch switches the authentication method to the federated JWT: the
+     * secret of the previous method is not merged into the patched authentication, where the
+     * validation would reject it together with the federated-jwt method.
+     */
+    @Test
+    void patchSwitchesTheAuthenticationMethodToFederatedJwt() throws Exception {
+        String clientId = "federated-jwt-patch-switch";
+        OIDCClientRepresentation.Auth secretAuth = new OIDCClientRepresentation.Auth();
+        secretAuth.setMethod(ClientIdAndSecretAuthenticator.PROVIDER_ID);
+        secretAuth.setSecret("top-secret");
+        OIDCClientRepresentation.Auth createdAuth = getResultingAuthConfigPost(secretAuth, clientId);
+        assertThat(createdAuth.getSecret(), is("top-secret"));
+
+        OIDCClientRepresentation.Auth federatedAuth = new OIDCClientRepresentation.Auth();
+        federatedAuth.setMethod(FederatedJWTClientAuthenticator.PROVIDER_ID);
+        federatedAuth.setIdentityProvider("my-idp");
+        federatedAuth.setSubject("my-subject");
+        OIDCClientRepresentation.Auth patchedAuth = getResultingAuthConfigPatch(federatedAuth, clientId);
+
+        assertThat(patchedAuth.getMethod(), is(FederatedJWTClientAuthenticator.PROVIDER_ID));
+        assertThat(patchedAuth.getIdentityProvider(), is("my-idp"));
+        assertThat(patchedAuth.getSubject(), is("my-subject"));
+        assertFederatedJwtAttributes(clientId, "my-idp", "my-subject");
+    }
+
+    /**
+     * Asserts that a merge patch switches the authentication method away from the federated JWT:
+     * the lookup identity of the previous method is not merged into the patched authentication,
+     * where the validation would reject it together with the client-secret method.
+     */
+    @Test
+    void patchSwitchesTheFederatedJwtMethodToTheClientSecret() throws Exception {
+        String clientId = "client-secret-patch-switch";
+        OIDCClientRepresentation.Auth federatedAuth = new OIDCClientRepresentation.Auth();
+        federatedAuth.setMethod(FederatedJWTClientAuthenticator.PROVIDER_ID);
+        federatedAuth.setIdentityProvider("my-idp");
+        federatedAuth.setSubject("my-subject");
+        OIDCClientRepresentation.Auth createdAuth = getResultingAuthConfigPost(federatedAuth, clientId);
+        assertThat(createdAuth.getIdentityProvider(), is("my-idp"));
+
+        OIDCClientRepresentation.Auth secretAuth = new OIDCClientRepresentation.Auth();
+        secretAuth.setMethod(ClientIdAndSecretAuthenticator.PROVIDER_ID);
+        secretAuth.setSecret("top-secret");
+        OIDCClientRepresentation.Auth patchedAuth = getResultingAuthConfigPatch(secretAuth, clientId);
+
+        assertThat(patchedAuth.getMethod(), is(ClientIdAndSecretAuthenticator.PROVIDER_ID));
+        assertThat(patchedAuth.getSecret(), is("top-secret"));
+        assertThat(patchedAuth.getIdentityProvider(), nullValue());
+        assertThat(patchedAuth.getSubject(), nullValue());
+        assertFederatedJwtAttributes(clientId, null, null);
+    }
+
+    /**
+     * Asserts that a patch providing the fields of both methods itself is rejected: only what the
+     * merge kept from the stored client is dropped on a method switch, never the caller's fields.
+     */
+    @Test
+    void patchWithAFederatedMethodAndASecretIsRejected() throws Exception {
+        String clientId = "federated-jwt-patch-invalid";
+        OIDCClientRepresentation.Auth secretAuth = new OIDCClientRepresentation.Auth();
+        secretAuth.setMethod(ClientIdAndSecretAuthenticator.PROVIDER_ID);
+        secretAuth.setSecret("top-secret");
+        getResultingAuthConfigPost(secretAuth, clientId);
+
+        var exception = assertThrows(BadRequestException.class, () -> getResultingAuthConfigPatchRawAuth(clientId,
+                "{\"method\":\"" + FederatedJWTClientAuthenticator.PROVIDER_ID + "\",\"identityProvider\":\"my-idp\",\"subject\":\"my-subject\",\"secret\":\"left-over\"}"));
+        assertThat(exception.getResponse().getStatus(), is(400));
+    }
+
+    private void assertFederatedJwtAttributes(String clientId, String issuer, String subject) {
+        var clients = adminClient.realm(getRealmName()).clients();
+        String uuid = clients.findByClientId(clientId).get(0).getId();
+        Map<String, String> attributes = clients.get(uuid).toRepresentation().getAttributes();
+        if (attributes == null) {
+            attributes = Map.of();
+        }
+        assertAttribute(attributes, FederatedJWTClientAuthenticator.JWT_CREDENTIAL_ISSUER_KEY, issuer);
+        assertAttribute(attributes, FederatedJWTClientAuthenticator.JWT_CREDENTIAL_SUBJECT_KEY, subject);
+    }
+
+    private void assertAttribute(Map<String, String> attributes, String key, String expected) {
+        if (expected == null) {
+            assertThat(attributes.get(key), nullValue());
+        } else {
+            assertThat(attributes.get(key), is(expected));
+        }
     }
 
     private OIDCClientRepresentation.Auth getResultingAuthConfigPost(OIDCClientRepresentation.Auth auth, String clientId, String... additionalFields) throws IllegalArgumentException {

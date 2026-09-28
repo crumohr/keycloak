@@ -5,5 +5,6 @@ org.keycloak.representations.admin.v2.validators.ServerManagedFieldUnmodifiedVal
 org.keycloak.representations.admin.v2.validators.ServiceAccountRolesRequireFlowValidator
 org.keycloak.representations.admin.v2.validators.ValidAuthMethodValidator
 org.keycloak.representations.admin.v2.validators.ValidCanonicalizationMethodValidator
+org.keycloak.representations.admin.v2.validators.ValidFederatedClientAuthValidator
 org.keycloak.representations.admin.v2.validators.ValidRedirectUrisValidator
 org.keycloak.representations.admin.v2.validators.ValidWebOriginValidator

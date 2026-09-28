@@ -14,6 +14,7 @@ import org.keycloak.representations.admin.v2.validation.PutClient;
 import org.keycloak.representations.admin.v2.validation.RedirectFlowsRequireUris;
 import org.keycloak.representations.admin.v2.validation.ServiceAccountRolesRequireFlow;
 import org.keycloak.representations.admin.v2.validation.ValidAuthMethod;
+import org.keycloak.representations.admin.v2.validation.ValidFederatedClientAuth;
 import org.keycloak.representations.admin.v2.validation.ValidWebOrigin;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -99,6 +100,7 @@ public class OIDCClientRepresentation extends BaseClientRepresentation {
     }
 
     @ClientSecretNotBlank(groups = PutClient.class, affectedFieldNames = {"secret"})
+    @ValidFederatedClientAuth
     public static class Auth extends BaseRepresentation {
 
         @NotBlank
@@ -113,6 +115,14 @@ public class OIDCClientRepresentation extends BaseClientRepresentation {
         @Size(max = 65536)
         @JsonPropertyDescription("Public key used to authenticate this client with Signed JWT authentication")
         private String certificate;
+
+        @Size(max = 255)
+        @JsonPropertyDescription("Alias of the realm identity provider that issues the client assertions for Federated JWT authentication")
+        private String identityProvider;
+
+        @Size(max = 255)
+        @JsonPropertyDescription("Expected `sub` claim of the client assertion for Federated JWT authentication")
+        private String subject;
 
         public String getMethod() {
             return method;
@@ -138,18 +148,35 @@ public class OIDCClientRepresentation extends BaseClientRepresentation {
             this.certificate = certificate;
         }
 
+        public String getIdentityProvider() {
+            return identityProvider;
+        }
+
+        public void setIdentityProvider(String identityProvider) {
+            this.identityProvider = identityProvider;
+        }
+
+        public String getSubject() {
+            return subject;
+        }
+
+        public void setSubject(String subject) {
+            this.subject = subject;
+        }
+
         @Override
         public boolean equals(Object o) {
             if (!(o instanceof Auth)) {
                 return false;
             }
             Auth auth = (Auth)o;
-            return Objects.equals(method, auth.method) && Objects.equals(secret, auth.secret) && Objects.equals(certificate, auth.certificate);
+            return Objects.equals(method, auth.method) && Objects.equals(secret, auth.secret) && Objects.equals(certificate, auth.certificate)
+                    && Objects.equals(identityProvider, auth.identityProvider) && Objects.equals(subject, auth.subject);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(method, secret, certificate);
+            return Objects.hash(method, secret, certificate, identityProvider, subject);
         }
     }
 

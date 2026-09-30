@@ -151,15 +151,48 @@ spec:
 If the referenced Secret does not exist, the CR will report a `HasErrors` status condition.
 When the value in the Kubernetes Secret changes, the operator detects the change within its polling interval and updates the client on the {project_name} server.
 
-=== Updating and deleting the applied client
+=== Using a ServiceAccount for Federated JWT Authentication
 
-The status records the UUID of the client this CR applied, and the UUID survives unchanged polls and error states.
-The operator acts only on that client.
+An OIDC client can use a ServiceAccount identity for `federated-jwt` authentication without storing a client secret.
+The reference namespace is optional and defaults to the `KeycloakOIDCClient` namespace:
+
+[source,yaml]
+----
+apiVersion: k8s.keycloak.org/v2alpha1
+kind: KeycloakOIDCClient
+metadata:
+  name: my-workload-client
+  namespace: applications
+spec:
+  keycloakCRName: example-kc
+  realm: my-realm
+  client:
+    auth:
+      method: federated-jwt
+      identityProvider: kubernetes
+      serviceAccountRef:
+        namespace: applications # optional; defaults to the client CR namespace
+        name: my-workload
+----
+
+The ServiceAccount must grant consent through the `operator.keycloak.org/allowed-oidc-client` annotation. Its comma-separated value must include `<client-cr-namespace>/<client-cr-name>@<realm>`; for this example, `applications/my-workload-client@my-realm`. An entry without the realm grants nothing, so a consent written ahead of time cannot be claimed by a client CR that points the same name at another realm. This consent is required for same-namespace references too. The operator has no RBAC to read ServiceAccounts on its own: every namespace containing a referenced ServiceAccount must bind the `keycloak-operator-serviceaccount-reader` ClusterRole to the operator's ServiceAccount with a RoleBinding, the namespace of the `KeycloakOIDCClient` for same-namespace references included. Binding it is the namespace owner's decision.
+
+The operator derives the assertion subject as `system:serviceaccount:applications:my-workload` and checks the ServiceAccount, deletion state, and consent before updating the client. A denied Kubernetes read is reported as an RBAC error and fails closed.
+Configure the `kubernetes` identity provider and the `federated-jwt` authentication flow in the realm separately.
+Do not set `secretRef` with `federated-jwt`; that method does not use a client secret. The CRD rejects that combination, a `serviceAccountRef` used with another method, and a `federated-jwt` authentication without `serviceAccountRef` and `identityProvider`.
+
+If the consent is missing on first reconciliation, the CR reports `HasErrors` and no client is created. If consent is withdrawn, the ServiceAccount is deleted or being deleted, or Kubernetes denies the read, the operator disables an already managed client and reports `HasErrors`. Before disabling, the operator reads the client by its clientId and compares the UUID with the one recorded in the CR status: a client re-created under the same clientId has a new UUID, is left untouched, and the CR reports the conflict in `HasErrors`. If the consent cannot be checked because the Kubernetes read fails transiently, the managed client is left unchanged, the CR reports `HasErrors`, and the reconciliation is retried. Restoring consent reapplies the desired configuration and enables the client.
+The applied ServiceAccount is recorded in the CR status and its consent is re-checked at the start of every reconciliation, before the desired configuration is validated. A withdrawn consent disables the managed client unless the same reconciliation applies a desired configuration that no longer uses that ServiceAccount: an update to another consented ServiceAccount, or to a non-federated method, is applied, the new binding is recorded, and the withdrawal of the old one no longer matters. An update that fails client-side or server-side, or still uses the withdrawn ServiceAccount, applies nothing, so the managed client is disabled. A desired configuration whose ServiceAccount refuses its consent is an invalid desired configuration: the error is reported, and the applied client is left untouched. A status that lost its recorded binding but still carries the applied client's identity and hash has the binding backfilled from an unchanged desired configuration.
+A status that lost the applied client entirely records nothing: the CR is then treated as new, so a federated CR never takes over the client it applied before the loss, and the consent of the previously applied binding can no longer be re-checked. The operator fails closed for enforcement in that state: when the consent is definitively refused and the client found under the CR's clientId is federated with exactly the subject this CR derives from the refused ServiceAccount, the operator disables that client and reports the conflict; a client of another authentication method or another subject may belong to another CR and is left untouched. A status that lost its applied client and moved to another ServiceAccount in the same step cannot be proven and stays as it is.
+While the server does not have the admin Client API v2 feature enabled, the operator cannot reach the client and consent enforcement pauses; it resumes when the feature is enabled again.
+Changing to another authentication method removes the federated lookup attributes when the updated client is applied.
 A status written by an earlier build records the last applied hash but not the applied client: the next reconciliation reads the client by its clientId and records its UUID, and such a CR deletes the client by its clientId, as that build did.
 Before updating a client it applied, the operator reads the client by its clientId and compares the UUID with the one recorded in the CR status: a client re-created under the same clientId is left untouched, no update is sent, and the CR reports the conflict in `HasErrors`. The update request also carries the recorded UUID, and the server rejects it if the stored client's UUID differs, so a client re-created in the short window between the verifying read and the update is not updated either. A client deleted from the realm is created again by the next update.
-Deleting the CR deletes the client that this CR applied; a CR that never applied a client deletes nothing. Before deleting, the operator reads the client by its clientId and compares the UUID with the one recorded in the CR status, so a client re-created under the same clientId is left in place and the CR is removed. The read needs view permission on the client; a denied read or a failed delete keeps the CR `Terminating`, and the deletion is retried with the polling interval until it succeeds. The deletion also waits, with the CR Terminating, while the feature is disabled, so the applied client is not orphaned. Without the Keycloak CR there is no server to reach and no way to wait for its return: the finalizer is released with a warning, the CR and its namespace are not blocked, and the applied client may remain on the {project_name} server. Only the delete cannot be made conditional, because it has no request body: a client re-created between the verifying read and the delete is still deleted.
-A client renamed directly in {project_name} is no longer found under the clientId: the operator reports the absence, and the renamed client escapes the deletion.
-While the server does not have the admin Client API v2 feature enabled, the operator cannot reach the client: the CR reports `HasErrors` and the operator keeps polling, so the client is applied or deleted as soon as the feature is enabled again.
+Deleting the CR deletes the client that this CR applied; a CR that never applied a client, for example because consent was never granted, deletes nothing. Before deleting, the operator reads the client by its clientId and compares the UUID with the one recorded in the CR status, so a client re-created under the same clientId is left in place and the CR is removed. The read needs view permission on the client; a denied read or a failed delete keeps the CR `Terminating`, and the deletion is retried with the polling interval until it succeeds. The deletion also waits, with the CR Terminating, while the feature is disabled, so the applied client is not orphaned. Without the Keycloak CR there is no server to reach and no way to wait for its return: the finalizer is released with a warning, the CR and its namespace are not blocked, and the applied client may remain on the {project_name} server. Like the update, the disable PATCH carries the recorded UUID and the server rejects a mismatch, so a client re-created between the verifying read and the disable is left enabled. Only the delete cannot be made conditional, because it has no request body: a client re-created between the verifying read and the delete is still deleted.
+A client renamed directly in {project_name} is no longer found under the clientId: the operator reports the absence, and the renamed client escapes both the disabling and the deletion.
+
+Two enabled clients using the same identity provider and ServiceAccount subject can prevent an uncached federated client lookup from resolving either client.
+Use a distinct ServiceAccount for each client.
 
 === Checking Client Status
 
@@ -218,6 +251,6 @@ The finalizer is kept while the Keycloak CR exists but the server does not have 
 Anyone with the ability to create or edit KeycloakOIDCClient or KeycloakSAMLClient CRs will have the full ability to create or edit clients that the admin credentials provide.
 ====
 
-The CR status records the applied client, and the operator deletes exactly what the status names: anyone allowed to write the `status` subresource of a client CR must be trusted like the operator itself.
+The CR status records the applied client and its ServiceAccount binding, and the operator disables and deletes exactly what the status names: anyone allowed to write the `status` subresource of a client CR must be trusted like the operator itself.
 
 </@tmpl.guide>

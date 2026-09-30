@@ -109,6 +109,8 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
         Map<String, KeycloakClientStatusCondition> existingConditions;
         Map<String, KeycloakClientStatusCondition> newConditions = new LinkedHashMap<String, KeycloakClientStatusCondition>();
         String uuid;
+        KeycloakClientStatus.AppliedServiceAccount appliedServiceAccount;
+        boolean appliedServiceAccountUpdated;
 
         KeycloakClientStatusAggregator(CustomResource<?, KeycloakClientStatus> resource) {
             this.generation = resource.getMetadata().getGeneration();
@@ -129,6 +131,17 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
             this.uuid = uuid;
         }
 
+        void setAppliedServiceAccount(KeycloakClientStatus.AppliedServiceAccount appliedServiceAccount) {
+            this.appliedServiceAccount = appliedServiceAccount;
+            this.appliedServiceAccountUpdated = true;
+        }
+
+        // the binding is recorded or cleared exactly when a create/update succeeds, so this tells
+        // the reconcile whether this run applied anything at all
+        boolean hasAppliedClient() {
+            return appliedServiceAccountUpdated;
+        }
+
         KeycloakClientStatus build() {
             KeycloakClientStatusBuilder statusBuilder = new KeycloakClientStatusBuilder();
             String now = Utils.iso8601Now();
@@ -139,9 +152,12 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
                     k -> new KeycloakClientStatusCondition(KeycloakStatusCondition.HAS_ERRORS, false, null, now,
                             generation));
             statusBuilder.withConditions(new ArrayList<>(existingConditions.values().stream().sorted(Comparator.comparing(KeycloakClientStatusCondition::getType)).toList()));
-            // keep the applied client identity unless a create/update established a new one:
-            // clearing it would lose ownership of the managed client on unchanged polls and error states
+            // keep the applied client identity and its ServiceAccount binding unless a create/update
+            // established new ones: clearing them would lose ownership of the managed client and the
+            // consent re-check of its binding on unchanged polls and error states
             statusBuilder.withUuid(uuid != null ? uuid : existingStatus.getUuid());
+            statusBuilder.withAppliedServiceAccount(appliedServiceAccountUpdated ? appliedServiceAccount
+                    : existingStatus.getAppliedServiceAccount());
             return statusBuilder.build();
         }
 
@@ -167,15 +183,63 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
         KeycloakClientStatusAggregator statusAggregator = new KeycloakClientStatusAggregator(resource);
         KeycloakClientStatus existingStatus = statusAggregator.getExistingStatus();
 
+        // Re-check the consent of the ServiceAccount binding recorded at apply time before any
+        // desired-spec validation or conversion: the checks in prepareRepresentation are skipped
+        // by a spec that is invalid or no longer federated. A definitive refusal is remembered,
+        // not thrown: the desired spec may migrate the client off the refused binding, and only
+        // a reconcile that does not apply such a spec rethrows it, so the error handling disables
+        // the managed client. A transient Kubernetes error is thrown right away: the managed
+        // client is left untouched and the reconcile retried, whatever the desired spec says.
+        // A wiped status records no binding; the consent of the applied binding is then unknown
+        // and no fallback infers the binding from the remote client, since that would adopt it
+        // without consent. Nothing re-enables the client in that state either: a federated
+        // desired spec is applied only with a granted consent, and a non-federated apply
+        // replaces the client's authentication server-side, which removes the federated
+        // lookup attributes.
+        KeycloakClientStatus.AppliedServiceAccount appliedServiceAccount = existingStatus.getAppliedServiceAccount();
+        KeycloakOIDCClientController.ServiceAccountAuthorizationException appliedBindingRefusal = null;
+        if (appliedServiceAccount != null && existingStatus.getUuid() != null && existingStatus.getHash() != null) {
+            try {
+                verifyAppliedServiceAccount(appliedServiceAccount, context);
+            } catch (KeycloakOIDCClientController.ServiceAccountUnavailableException e) {
+                throw e;
+            } catch (KeycloakOIDCClientController.ServiceAccountAuthorizationException e) {
+                appliedBindingRefusal = e;
+            }
+        }
+
+        UpdateControl<R> updateControl;
+        try {
+            updateControl = reconcileDesiredSpec(resource, context, keycloak, statusAggregator, existingStatus);
+        } catch (Exception desiredSpecError) {
+            if (appliedBindingRefusal != null) {
+                // the desired spec did not migrate the client off the refused binding: the
+                // withdrawal is the error that must reach the error handling and disable the
+                // managed client, with the failed migration attached for the log
+                appliedBindingRefusal.addSuppressed(desiredSpecError);
+                throw appliedBindingRefusal;
+            }
+            throw desiredSpecError;
+        }
+        if (appliedBindingRefusal != null && !statusAggregator.hasAppliedClient()) {
+            // nothing was applied, so the client is still bound to the refused ServiceAccount
+            throw appliedBindingRefusal;
+        }
+        return updateControl;
+    }
+
+    private UpdateControl<R> reconcileDesiredSpec(R resource, Context<R> context, Keycloak keycloak,
+            KeycloakClientStatusAggregator statusAggregator, KeycloakClientStatus existingStatus) throws Exception {
         if (!hasFeatureEnabled(keycloak)) {
             statusAggregator.setCondition(KeycloakClientStatusCondition.HAS_ERRORS, Boolean.TRUE, "Cannot create/update because the server does not have %s enabled".formatted(CLIENT_ADMIN_API_V2));
             KeycloakClientStatus status = statusAggregator.build();
-            // the last applied hash belongs to the applied identity that build() keeps: without it,
-            // the next reconcile would resend an update although nothing changed
+            // the last applied hash belongs to the applied identity and binding that build() keeps:
+            // without it, both the consent re-check of the recorded binding and the disable gate
+            // would stay bypassed after the feature returns
             status.setHash(existingStatus.getHash());
             resource.setStatus(status);
             // nothing watches the Keycloak CR, so without a reschedule here the poll loop
-            // stops and the client is neither applied nor deleted until the CR or the operator changes
+            // stops and consent enforcement dies until the client CR or the operator restarts
             return UpdateControl.patchStatus(resource).rescheduleAfter(Constants.RETRY_DURATION);
         }
 
@@ -185,7 +249,13 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
         map.put(BaseClientRepresentation.DISCRIMINATOR_FIELD, client.getProtocol());
         T rep = context.getClient().getKubernetesSerialization().convertValue(map, getTargetRepresentation());
         // then let the controller subclass apply specific handling
-        boolean poll = prepareRepresentation(client, rep, context);
+        boolean poll;
+        try {
+            poll = prepareRepresentation(client, rep, context);
+        } catch (KeycloakOIDCClientController.ServiceAccountAuthorizationException desiredBindingRefusal) {
+            recordLegacyBinding(resource, context, statusAggregator, existingStatus, client, rep);
+            throw desiredBindingRefusal;
+        }
         rep.setClientId(resource.getMetadata().getName());
 
         String hash = Utils.hash(List.of(rep));
@@ -215,7 +285,7 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
             appliedUuid = null;
         }
 
-        if (!hash.equals(existingStatus.getHash())) {
+        if (shouldUpdateClient(hash, existingStatus)) {
             // writing by clientId would silently adopt a client re-created under the same clientId,
             // so a CR with an applied client verifies the recorded identity first and sends it in
             // the body: the server rejects an update whose uuid differs from the stored client, so
@@ -228,6 +298,13 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
                         throw new RuntimeException("%s, not updating it".formatted(
                                 uuidConflict(resource, appliedUuid, remote.getUuid())));
                     }
+                } else if (appliedServiceAccountOf(client, context) != null && getRemoteClient(clientApi) != null) {
+                    // a federated client binds a consented ServiceAccount identity: an existing
+                    // client under this clientId was created by someone else, and taking it over
+                    // would bind that client's identity to this CR's ServiceAccount
+                    throw new RuntimeException("Client CR %s/%s: a client with clientId %s already exists and was not created by this CR, not creating it".formatted(
+                            resource.getMetadata().getNamespace(), resource.getMetadata().getName(),
+                            resource.getMetadata().getName()));
                 }
                 rep.setUuid(appliedUuid);
                 return clientApi.createOrUpdateClient(rep);
@@ -236,12 +313,21 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
             if (response.getStatus() == HttpURLConnection.HTTP_OK || response.getStatus() == HttpURLConnection.HTTP_CREATED) {
                 BaseClientRepresentation resultingRep = response.readEntity(BaseClientRepresentation.class);
                 statusAggregator.setUuid(resultingRep.getUuid());
+                statusAggregator.setAppliedServiceAccount(appliedServiceAccountOf(client, context));
             } else {
                 // if not ok response, throw exception to allow the retry loop
                 // TODO however not all errors (something not validating) should get retried every 10 seconds
                 // that should instead get captured in the status
                 String message = response.hasEntity() ? response.readEntity(String.class) : "";
                 throw new RuntimeException("Client update operation not sucessful with status code " + response.getStatus() + " : " + message);
+            }
+        } else if (existingStatus.getUuid() != null && existingStatus.getAppliedServiceAccount() == null) {
+            // backfill for a client applied by an older build that recorded no binding: the
+            // unchanged hash proves the applied client carries this spec's binding, so the
+            // consent pre-check enforces it from the next reconcile on
+            KeycloakClientStatus.AppliedServiceAccount desiredBinding = appliedServiceAccountOf(client, context);
+            if (desiredBinding != null) {
+                statusAggregator.setAppliedServiceAccount(desiredBinding);
             }
         }
 
@@ -264,6 +350,37 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
         return updateControl;
     }
 
+    // A status whose client was applied by an older build records no binding, so the consent of
+    // the applied binding is never re-checked and a withdrawn consent could not disable the
+    // client. When the desired spec still is the applied one, its hash equals the recorded hash,
+    // which proves the applied client carries this spec's binding: record it, so the error
+    // handling of the very refusal enforces it instead of retrying forever.
+    private void recordLegacyBinding(R resource, Context<R> context, KeycloakClientStatusAggregator statusAggregator,
+            KeycloakClientStatus existingStatus, S client, T rep) {
+        if (existingStatus.getUuid() == null || existingStatus.getHash() == null
+                || existingStatus.getAppliedServiceAccount() != null) {
+            return;
+        }
+        KeycloakClientStatus.AppliedServiceAccount desiredBinding = appliedServiceAccountOf(client, context);
+        rep.setClientId(resource.getMetadata().getName());
+        if (desiredBinding == null || !Utils.hash(List.of(rep)).equals(existingStatus.getHash())) {
+            return;
+        }
+        statusAggregator.setAppliedServiceAccount(desiredBinding);
+        // the refusal's error handling builds the status from the resource, so the backfilled
+        // binding must be on it, with the hash and identity its disable gate relies on
+        KeycloakClientStatus status = statusAggregator.build();
+        status.setHash(existingStatus.getHash());
+        resource.setStatus(status);
+    }
+
+    static boolean shouldUpdateClient(String desiredHash, KeycloakClientStatus existingStatus) {
+        boolean recoveringFromServiceAccountError = existingStatus.getUuid() != null && existingStatus.getHash() != null
+                && existingStatus.getConditions().stream().anyMatch(condition ->
+                        KeycloakClientStatusCondition.HAS_ERRORS.equals(condition.getType()) && Boolean.TRUE.equals(condition.getStatus()));
+        return !desiredHash.equals(existingStatus.getHash()) || recoveringFromServiceAccountError;
+    }
+
     private boolean isServerReady(Context<R> context, R resource) {
         StatefulSet existingDeployment = context.getClient().resources(StatefulSet.class)
                 .inNamespace(resource.getMetadata().getNamespace()).withName(resource.getSpec().getKeycloakCRName())
@@ -284,6 +401,35 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
     abstract boolean prepareRepresentation(S crRepresentation, T targetRepresentation, Context<?> context);
 
     abstract Class<T> getTargetRepresentation();
+
+    /**
+     * Verifies the consent of the ServiceAccount binding recorded in the status, before any
+     * desired-spec work. The reconcile remembers a definitive refusal and rethrows it unless
+     * the desired spec is applied and no longer uses the refused binding; a transient failure
+     * is rethrown so the managed client is left untouched and the reconcile is retried. Does
+     * nothing by default: only the OIDC controller applies federated clients.
+     */
+    void verifyAppliedServiceAccount(KeycloakClientStatus.AppliedServiceAccount appliedServiceAccount, Context<?> context) {
+    }
+
+    /**
+     * The ServiceAccount the desired spec binds the client to, or null when the desired
+     * configuration is not federated; recorded in the status when an apply succeeds, and
+     * cleared by an applied non-federated configuration. Returns null by default.
+     */
+    KeycloakClientStatus.AppliedServiceAccount appliedServiceAccountOf(S crRepresentation, Context<?> context) {
+        return null;
+    }
+
+    /**
+     * Whether the remote client was applied by this CR despite the status recording no identity,
+     * judged from the definitive refusal of a binding: the federated subject that this CR derives
+     * from the refused ServiceAccount is the only ownership proof such a status has. Only the OIDC
+     * controller can tell; returns false by default.
+     */
+    boolean carriesDerivedSubject(BaseClientRepresentation remote, KeycloakOIDCClientController.ServiceAccountAuthorizationException refusal) {
+        return false;
+    }
 
     /**
      * Uses a finalizer to ensure clients are not orphaned unless a user goes out of
@@ -380,15 +526,96 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
         Log.error("--- Error reconciling", e);
 
         KeycloakClientStatusAggregator status = new KeycloakClientStatusAggregator(resource);
-        status.setCondition(KeycloakClientStatusCondition.HAS_ERRORS, true, "Error performing operations:\n" + e.getMessage());
-        // keep the last applied identity and hash for every error: the hash stays the last
-        // successfully applied one, so an unchanged poll after a transient error does not resend
-        // the update, while a change that failed to apply still differs and is re-applied
+        String message = "Error performing operations:\n" + e.getMessage();
+        KeycloakClientStatus existingStatus = status.getExistingStatus();
+        KeycloakOIDCClientController.ServiceAccountAuthorizationException consentRefusal =
+                e instanceof KeycloakOIDCClientController.ServiceAccountAuthorizationException refusal ? refusal : null;
+        // only a refusal of the binding recorded in the status disables: the applied client was
+        // last applied with that ServiceAccount's consent. A refused desired binding is an
+        // invalid desired spec, reported like any other, and the applied client stays as it is.
+        boolean definitiveConsentLoss = consentRefusal != null
+                && consentRefusal.concerns(existingStatus.getAppliedServiceAccount());
+        // a status that lost the applied identity locks the CR out: nothing was recorded, so a
+        // client this very CR applied before the loss is refused as someone else's, the consent
+        // pre-check never runs, and a withdrawal could not disable it. The derived subject of the
+        // refused binding is the only ownership proof left, so the refused remote client itself
+        // is checked: fail closed for a client that carries it.
+        boolean lostAppliedIdentity = consentRefusal != null && existingStatus.getUuid() == null
+                && existingStatus.getAppliedServiceAccount() == null;
+        if (lostAppliedIdentity || definitiveConsentLoss && existingStatus.getUuid() != null && existingStatus.getHash() != null) {
+            try {
+                Keycloak keycloak = context.getClient().resources(Keycloak.class)
+                        .inNamespace(resource.getMetadata().getNamespace())
+                        .withName(resource.getSpec().getKeycloakCRName()).get();
+                if (keycloak != null && hasFeatureEnabled(keycloak)) {
+                    String note = invoke(resource, context, keycloak, clientApi -> {
+                        BaseClientRepresentation remote;
+                        try {
+                            remote = getRemoteClient(clientApi);
+                        } catch (WebApplicationException readError) {
+                            // the verification read failed, not the disable itself: report it
+                            // separately from the patch failure handled by the caller
+                            Log.warn("Client CR %s/%s: the Keycloak client with clientId %s could not be read (HTTP %d)".formatted(
+                                    resource.getMetadata().getNamespace(), resource.getMetadata().getName(),
+                                    resource.getMetadata().getName(), readError.getResponse().getStatus()));
+                            return "Failed to read the managed client (HTTP %d), it was not disabled".formatted(
+                                    readError.getResponse().getStatus());
+                        }
+                        if (remote == null) {
+                            // already gone from the realm: nothing to disable
+                            return null;
+                        }
+                        if (lostAppliedIdentity) {
+                            // no identity was recorded, so the patch is conditional on the remote
+                            // client's own uuid and only a client carrying the derived subject of
+                            // the refused binding is disabled; anything else may belong to another
+                            // CR and is left untouched, with the conflict reported
+                            if (remote.getUuid() == null || !carriesDerivedSubject(remote, consentRefusal)) {
+                                String conflictMessage = "Client CR %s/%s: the Keycloak client with clientId %s is not federated with the subject derived from the refused ServiceAccount, so this CR may not have applied it, not disabling it".formatted(
+                                        resource.getMetadata().getNamespace(), resource.getMetadata().getName(),
+                                        resource.getMetadata().getName());
+                                Log.warn(conflictMessage);
+                                return conflictMessage;
+                            }
+                            disableManagedClient(clientApi, remote.getUuid());
+                            return "The status records no applied client: the Keycloak client with clientId %s carries the subject derived from the refused ServiceAccount, so it was disabled".formatted(
+                                    resource.getMetadata().getName());
+                        }
+                        if (!existingStatus.getUuid().equals(remote.getUuid())) {
+                            // disabling by CR name would hit a client this CR never applied;
+                            // the reconcile keeps failing closed, so the conflict stays visible
+                            String conflictMessage = uuidConflict(resource, existingStatus.getUuid(), remote.getUuid());
+                            Log.warn("%s, not disabling it".formatted(conflictMessage));
+                            return conflictMessage;
+                        }
+                        disableManagedClient(clientApi, existingStatus.getUuid());
+                        return null;
+                    });
+                    if (note != null) {
+                        message += "\n" + note;
+                    }
+                }
+            } catch (Exception disableError) {
+                e.addSuppressed(disableError);
+                message += "\nFailed to disable the managed client: " + disableError.getMessage();
+            }
+        }
+        // Keep the last applied identity and hash for every error: the identity lets a later consent
+        // withdrawal disable the managed client, and the hash stays the last successfully applied one,
+        // so a change that failed to apply still differs and is re-applied.
+        status.setCondition(KeycloakClientStatusCondition.HAS_ERRORS, true, message);
         KeycloakClientStatus errorStatus = status.build();
-        errorStatus.setHash(status.getExistingStatus().getHash());
+        errorStatus.setHash(existingStatus.getHash());
         resource.setStatus(errorStatus);
 
         return ErrorStatusUpdateControl.patchStatus(resource).rescheduleAfter(Constants.RETRY_DURATION);
+    }
+
+    static void disableManagedClient(ClientApi clientApi, String uuid) {
+        // the uuid makes the patch conditional: the server rejects it when the stored client's uuid
+        // differs, so a replacement created after the verifying read is not disabled
+        clientApi.patchClient(new ByteArrayInputStream(
+                "{\"enabled\":false,\"uuid\":\"%s\"}".formatted(uuid).getBytes(StandardCharsets.UTF_8)));
     }
 
     // the client with this CR's clientId, or null when the realm no longer has one

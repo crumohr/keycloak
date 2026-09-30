@@ -27,10 +27,12 @@ import io.sundr.builder.annotations.Buildable;
 public class KeycloakClientStatus {
 
     private String uuid;
-    
+
     private Long observedGeneration;
-    
+
     private String hash;
+
+    private AppliedServiceAccount appliedServiceAccount;
 
     private List<KeycloakClientStatusCondition> conditions = new ArrayList<KeycloakClientStatusCondition>();
 
@@ -43,7 +45,7 @@ public class KeycloakClientStatus {
     }
 
     // TODO: will the id or anything else be generated such that it needs to be in the status
-    
+
     public Long getObservedGeneration() {
         return observedGeneration;
     }
@@ -68,6 +70,51 @@ public class KeycloakClientStatus {
         this.hash = hash;
     }
 
+    public AppliedServiceAccount getAppliedServiceAccount() {
+        return appliedServiceAccount;
+    }
+
+    public void setAppliedServiceAccount(AppliedServiceAccount appliedServiceAccount) {
+        this.appliedServiceAccount = appliedServiceAccount;
+    }
+
+    // The ServiceAccount a successfully applied client is bound to. Consent for it is re-checked
+    // on every reconciliation while this is recorded, independently of what the desired spec says.
+    public static class AppliedServiceAccount {
+
+        private String namespace;
+        private String name;
+
+        public String getNamespace() {
+            return namespace;
+        }
+
+        public void setNamespace(String namespace) {
+            this.namespace = namespace;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            AppliedServiceAccount that = (AppliedServiceAccount) o;
+            return Objects.equals(getNamespace(), that.getNamespace()) && Objects.equals(getName(), that.getName());
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(getNamespace(), getName());
+        }
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -76,11 +123,12 @@ public class KeycloakClientStatus {
         return Objects.equals(getConditions(), status.getConditions())
                 && Objects.equals(getUuid(), status.getUuid())
                 && Objects.equals(getHash(), status.getHash())
+                && Objects.equals(getAppliedServiceAccount(), status.getAppliedServiceAccount())
                 && Objects.equals(getObservedGeneration(), status.getObservedGeneration());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(getConditions(), getUuid(), getHash(), getObservedGeneration());
+        return Objects.hash(getConditions(), getUuid(), getHash(), getAppliedServiceAccount(), getObservedGeneration());
     }
 }

@@ -38,6 +38,13 @@ public final class Constants {
     public static final String MANAGED_BY_VALUE = "keycloak-operator";
     public static final String COMPONENT_LABEL = "app.kubernetes.io/component";
     public static final String KEYCLOAK_KIND_ANNOTATION = "operator.keycloak.org/kind";
+    /**
+     * Consent annotation on a ServiceAccount whose identity a KeycloakOIDCClient binds for
+     * federated-jwt authentication. The value is a comma-separated list of clients; each entry
+     * is trimmed and must match exactly {@code <namespace>/<name>@<realm>} of the client CR.
+     * An entry without the realm grants nothing.
+     */
+    public static final String ALLOWED_OIDC_CLIENT_ANNOTATION = "operator.keycloak.org/allowed-oidc-client";
     public static final String KEYCLOAK_PAUSE_ANNOTATION = "operator.keycloak.org/pause";
     public static final String KEYCLOAK_PAUSED_ANNOTATION = "operator.keycloak.org/paused";
     public static final String KEYCLOAK_MIGRATING_ANNOTATION = "operator.keycloak.org/migrating";

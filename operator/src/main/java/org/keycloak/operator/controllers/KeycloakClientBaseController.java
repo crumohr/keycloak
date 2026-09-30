@@ -139,7 +139,9 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
                     k -> new KeycloakClientStatusCondition(KeycloakStatusCondition.HAS_ERRORS, false, null, now,
                             generation));
             statusBuilder.withConditions(new ArrayList<>(existingConditions.values().stream().sorted(Comparator.comparing(KeycloakClientStatusCondition::getType)).toList()));
-            statusBuilder.withUuid(uuid);
+            // keep the applied client identity unless a create/update established a new one:
+            // clearing it would lose ownership of the managed client on unchanged polls and error states
+            statusBuilder.withUuid(uuid != null ? uuid : existingStatus.getUuid());
             return statusBuilder.build();
         }
 
@@ -163,11 +165,18 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
                 .inNamespace(resource.getMetadata().getNamespace()).withName(kcName).require();
 
         KeycloakClientStatusAggregator statusAggregator = new KeycloakClientStatusAggregator(resource);
+        KeycloakClientStatus existingStatus = statusAggregator.getExistingStatus();
 
         if (!hasFeatureEnabled(keycloak)) {
             statusAggregator.setCondition(KeycloakClientStatusCondition.HAS_ERRORS, Boolean.TRUE, "Cannot create/update because the server does not have %s enabled".formatted(CLIENT_ADMIN_API_V2));
-            resource.setStatus(statusAggregator.build());
-            return UpdateControl.patchStatus(resource);
+            KeycloakClientStatus status = statusAggregator.build();
+            // the last applied hash belongs to the applied identity that build() keeps: without it,
+            // the next reconcile would resend an update although nothing changed
+            status.setHash(existingStatus.getHash());
+            resource.setStatus(status);
+            // nothing watches the Keycloak CR, so without a reschedule here the poll loop
+            // stops and the client is neither applied nor deleted until the CR or the operator changes
+            return UpdateControl.patchStatus(resource).rescheduleAfter(Constants.RETRY_DURATION);
         }
 
         S client = resource.getSpec().getClient();
@@ -181,8 +190,46 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
 
         String hash = Utils.hash(List.of(rep));
 
-        if (!hash.equals(statusAggregator.getExistingStatus().getHash())) {
+        // A status from a build before the applied client was recorded carries the last applied
+        // hash but no uuid, and an unchanged poll never applies anything that would record it:
+        // such a CR was applied under the upstream semantics of owning the clientId, so the next
+        // reconcile adopts the uuid of the client the realm has under it. Without the adoption the
+        // CR would never act on its client again, and its cleanup would mistake it for a CR that
+        // never applied anything and leave the client in place.
+        final String appliedUuid;
+        if (existingStatus.getUuid() != null) {
+            appliedUuid = existingStatus.getUuid();
+        } else if (existingStatus.getHash() != null) {
+            String remoteUuid = invoke(resource, context, keycloak, clientApi -> {
+                BaseClientRepresentation remote = getRemoteClient(clientApi);
+                return remote == null ? null : remote.getUuid();
+            });
+            if (remoteUuid != null) {
+                Log.warn("Client CR %s/%s: adopting the Keycloak client with clientId %s and uuid %s, which an earlier build applied without recording its identity".formatted(
+                        resource.getMetadata().getNamespace(), resource.getMetadata().getName(),
+                        resource.getMetadata().getName(), remoteUuid));
+                statusAggregator.setUuid(remoteUuid);
+            }
+            appliedUuid = remoteUuid;
+        } else {
+            appliedUuid = null;
+        }
+
+        if (!hash.equals(existingStatus.getHash())) {
+            // writing by clientId would silently adopt a client re-created under the same clientId,
+            // so a CR with an applied client verifies the recorded identity first and sends it in
+            // the body: the server rejects an update whose uuid differs from the stored client, so
+            // a replacement created after the read is not modified either; a realm without the
+            // client is re-created
             var response = invoke(resource, context, keycloak, clientApi -> {
+                if (appliedUuid != null) {
+                    BaseClientRepresentation remote = getRemoteClient(clientApi);
+                    if (remote != null && !appliedUuid.equals(remote.getUuid())) {
+                        throw new RuntimeException("%s, not updating it".formatted(
+                                uuidConflict(resource, appliedUuid, remote.getUuid())));
+                    }
+                }
+                rep.setUuid(appliedUuid);
                 return clientApi.createOrUpdateClient(rep);
             });
 
@@ -249,30 +296,83 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
         Keycloak keycloak = context.getClient().resources(Keycloak.class)
                 .inNamespace(resource.getMetadata().getNamespace()).withName(kcName).get();
 
+        KeycloakClientStatus status = resource.getStatus();
+        String appliedUuid = status == null ? null : status.getUuid();
+        // a status from a build before the applied client was recorded carries the last applied
+        // hash but no uuid: the CR applied a client under the upstream semantics of owning the
+        // clientId, so its deletion deletes whatever the realm has under that clientId, as before
+        boolean legacyAppliedClient = appliedUuid == null && status != null && status.getHash() != null;
+        if (appliedUuid == null && !legacyAppliedClient) {
+            // deleting by CR name would remove a Keycloak client that this CR never applied
+            Log.warn("Client CR %s/%s never applied a client, nothing to delete".formatted(
+                    resource.getMetadata().getNamespace(), resource.getMetadata().getName()));
+            return DeleteControl.defaultDelete();
+        }
+
         if (keycloak == null) {
+            // without the Keycloak CR there is no server to reach, and keeping the finalizer
+            // would block the deletion of the CR and its namespace forever: release it like
+            // upstream did, at the risk of leaving the applied client in the realm
+            Log.warn("Client CR %s/%s: the Keycloak CR %s is missing, the applied client may remain on the server".formatted(
+                    resource.getMetadata().getNamespace(), resource.getMetadata().getName(), kcName));
             return DeleteControl.defaultDelete();
         }
 
         if (!hasFeatureEnabled(keycloak)) {
-            // TODO: this behavior is not very straight-forward. For now just log an error
-            // in the server and move on
-            Log.error("Cannot delete Client $s/%s because the server does not have %s enabled.".formatted(
+            // deleting now would orphan the applied client in the realm: keep the finalizer and
+            // retry until the feature is enabled, so the guarded delete can run
+            Log.warn("Client CR %s/%s: the applied client cannot be deleted because the server does not have %s enabled, the deletion will be retried".formatted(
                     resource.getMetadata().getNamespace(), resource.getMetadata().getName(), CLIENT_ADMIN_API_V2));
-            return DeleteControl.defaultDelete();
+            return DeleteControl.noFinalizerRemoval().rescheduleAfter(config.keycloak().pollIntervalSeconds(), TimeUnit.SECONDS);
         }
 
-        invoke(resource, context, keycloak, client -> {
-            try {
-                client.deleteClient();
-            } catch (WebApplicationException e) {
-                if (e.getResponse().getStatus() != 404) {
-                    throw e;
+        try {
+            invoke(resource, context, keycloak, client -> {
+                BaseClientRepresentation remote = getRemoteClient(client);
+                if (remote == null) {
+                    // already gone from the realm: nothing to delete, and the CR must not hang on its finalizer
+                    return null;
                 }
-            }
-            return null;
-        });
+                if (!legacyAppliedClient && !appliedUuid.equals(remote.getUuid())) {
+                    // a client re-created under the same clientId has a new uuid, so this CR no longer owns it
+                    Log.warn("%s, not deleting it".formatted(uuidConflict(resource, appliedUuid, remote.getUuid())));
+                    return null;
+                }
+                if (legacyAppliedClient) {
+                    Log.warn("Client CR %s/%s: deleting the Keycloak client with clientId %s and uuid %s, which an earlier build applied without recording its identity".formatted(
+                            resource.getMetadata().getNamespace(), resource.getMetadata().getName(),
+                            resource.getMetadata().getName(), remote.getUuid()));
+                }
+                deleteRemoteClient(client);
+                return null;
+            });
+        } catch (Exception e) {
+            // the SDK retry gives up on a failing cleanup after a few attempts, which would strand
+            // the CR on its finalizer with no further retry: keep the finalizer and reschedule the
+            // deletion with the poll interval instead
+            Log.warn("Client CR %s/%s: the Keycloak client with clientId %s could not be read or deleted (%s), the deletion will be retried".formatted(
+                    resource.getMetadata().getNamespace(), resource.getMetadata().getName(),
+                    resource.getMetadata().getName(), e.getMessage()));
+            return DeleteControl.noFinalizerRemoval().rescheduleAfter(config.keycloak().pollIntervalSeconds(), TimeUnit.SECONDS);
+        }
 
         return DeleteControl.defaultDelete();
+    }
+
+    // the delete has no request body to make it conditional, so the response decides: anything but
+    // a success or an already-gone 404 is an error for the caller to retry
+    private static void deleteRemoteClient(ClientApi clientApi) {
+        var response = clientApi.deleteClient();
+        try {
+            int status = response.getStatus();
+            if ((status >= 200 && status < 300) || status == 404) {
+                // the client is gone from the realm, or was already gone: nothing to retry
+                return;
+            }
+            throw new RuntimeException("Client delete operation not successful with status code " + status);
+        } finally {
+            response.close();
+        }
     }
 
     @Override
@@ -281,9 +381,35 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
 
         KeycloakClientStatusAggregator status = new KeycloakClientStatusAggregator(resource);
         status.setCondition(KeycloakClientStatusCondition.HAS_ERRORS, true, "Error performing operations:\n" + e.getMessage());
-        resource.setStatus(status.build());
+        // keep the last applied identity and hash for every error: the hash stays the last
+        // successfully applied one, so an unchanged poll after a transient error does not resend
+        // the update, while a change that failed to apply still differs and is re-applied
+        KeycloakClientStatus errorStatus = status.build();
+        errorStatus.setHash(status.getExistingStatus().getHash());
+        resource.setStatus(errorStatus);
 
         return ErrorStatusUpdateControl.patchStatus(resource).rescheduleAfter(Constants.RETRY_DURATION);
+    }
+
+    // the client with this CR's clientId, or null when the realm no longer has one
+    static BaseClientRepresentation getRemoteClient(ClientApi clientApi) {
+        try {
+            return clientApi.getClient();
+        } catch (WebApplicationException e) {
+            if (e.getResponse().getStatus() != 404) {
+                throw e;
+            }
+            return null;
+        }
+    }
+
+    static String uuidConflict(CustomResource<?, KeycloakClientStatus> resource, String appliedUuid, String remoteUuid) {
+        // the operator applies and addresses the client through the CR name, so the clientId is that name
+        String clientId = resource.getMetadata().getName();
+        // a representation without a uuid is not the client this CR applied either
+        String found = remoteUuid == null ? "no uuid" : "uuid %s".formatted(remoteUuid);
+        return "Client CR %s/%s: the Keycloak client with clientId %s has %s, but this CR applied %s".formatted(
+                resource.getMetadata().getNamespace(), clientId, clientId, found, appliedUuid);
     }
 
     @Path("admin/api")
@@ -301,7 +427,8 @@ public abstract class KeycloakClientBaseController<R extends CustomResource<? ex
         this.addressOverride = addressOverride;
     }
 
-    private <V> V invoke(R resource, Context<R> context, Keycloak keycloak,
+    // package-private for testability: unit tests intercept the Admin API call instead of reaching a server
+    <V> V invoke(R resource, Context<R> context, Keycloak keycloak,
             Function<ClientApi, V> action) {
         if (!isServerReady(context, resource)) {
             throw new RuntimeException("A replica of the server is not yet ready. The operation will be retried");
